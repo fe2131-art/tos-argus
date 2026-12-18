@@ -1,0 +1,128 @@
+# ============================================================
+# Argus 0.43.5 (#872, wave97 draft)
+# - Upstream image releaseargus/argus:0.43.5 (Hub tag verified
+#   2026-12-18 by the coordinator: amd64 34,877,153 B / arm64 32,449,701 B,
+#   manifest digest sha256:f567c867ac6f...; pushed 2026-12-18).
+#   Apache-2.0 (see upstream-LICENSE.txt, tag 0.43.5 raw).
+# - Single container, one published port: the web UI (8080
+#   inside the container) at http://<NAS>:19475/. Release
+#   monitor: watches websites / GitHub repos for new releases
+#   and notifies via Gotify / Slack / webhook when configured.
+#   No external database: SQLite lives in /app/data/argus.db.
+# - Data layout (upstream Dockerfile + README, verified
+#   2026-12-18 from tag 0.43.5 raw): WORKDIR /app, config at
+#   /app/config.yml (default -config.file "config.yml"),
+#   DB at data/argus.db (default -data.database-file).
+#   The image ships /app/config.yml (= config.yml.example,
+#   one sample service) and /app/data owned by argus:argus
+#   (uid 911). Both are root/911-owned, so the wrapper below
+#   NEVER touches them: it writes its own config.yml into the
+#   appdata volume (/app/data) and passes -config.file and
+#   -data.database-file explicitly.
+# - Auth (upstream README, tag 0.43.5): disabled by default.
+#   This package enables settings.auth.enabled + local login.
+#   NO default password. At first boot the wrapper runs
+#   `argus -auth.create-admin admin` (generates a password,
+#   prints it to stdout and exits, per README) and saves the
+#   whole stdout to /app/data/.argus-admin-password (mode 600).
+#   If admin creation fails, the wrapper warns and still starts
+#   the server, so the UI first-run setup page stays available
+#   as the fallback (it is reachable without credentials until
+#   an account exists). Basic auth is NOT configured (it is
+#   mutually exclusive with settings.auth).
+# - Non-root (upstream entrypoint.sh, tag 0.43.5, read in full):
+#   if run as root it rewrites /etc/passwd to ARGUS_UID:GID,
+#   chowns /app, /app/data, /app/data/argus.db, /app/config.yml
+#   and su-execs to argus (uid 911). If run as NON-root it
+#   falls through to `exec argus "$@"` -- so user: 1000:1000
+#   does NOT break the entrypoint. Even so, this package
+#   bypasses the entrypoint with a wrapper, because the
+#   entrypoint's root branch does chown on paths the TOS
+#   installer also manages, and the image-owned /app/config.yml
+#   and 911-owned /app/data are not writable by uid 1000.
+#   The wrapper only writes inside the appdata volume, which
+#   the TOS installer chowns to the compose user (1000:1000).
+#   `user: 911:911` was rejected: it would pin the package to
+#   the image-internal uid and collide with the TOS installer's
+#   appdata chown behaviour (D18 pattern seen in GO Feature
+#   Flag Relay / SnappyMail / Mikochi).
+#   TO CONFIRM at boot check: the wrapper runs as uid 1000,
+#   /app/data is writable, the admin password file is created
+#   (600), login works, and no write outside /app/data occurs.
+# - Healthcheck: the image ships an /healthcheck binary
+#   (Dockerfile copies _healthcheck build output to
+#   /healthcheck). Its source (tag 0.43.5, _healthcheck/main.go)
+#   takes one URL argument, GETs it and exits 0 on ANY HTTP
+#   response, 1 on error. Used here against
+#   http://localhost:8080/api/v1/healthcheck. NOTE: it exits 0
+#   even on 401/404, so the boot check must ALSO curl GET /
+#   and /api/v1/healthcheck and record the real status codes.
+#   The image is Alpine and ships curl, but the built-in
+#   binary is the primary probe (no bash /dev/tcp: Alpine
+#   /bin/sh is busybox ash, which has no /dev/tcp).
+# - External communication (verified from README + example
+#   config only): the packaged config monitors the Argus
+#   project itself (service release-argus/Argus, type github),
+#   so the server periodically queries the GitHub API for new
+#   Argus releases. No Gotify / Slack / webhook / SMTP is
+#   configured in this package. Telemetry / automatic update
+#   check: none (verified by a full check of the upstream source
+#   tree at tag 0.43.5: no usage statistics, no self-update check).
+# - No secrets are set in environment on purpose: no password,
+#   no token, no webhook URL.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: releaseargus/argus:0.43.5
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      - TZ=Etc/UTC
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__:/app/data
+    ports:
+      - "19475:8080"
+    user: "1000:1000"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        mkdir -p /app/data
+        if [ ! -f /app/data/config.yml ]; then
+          cat > /app/data/config.yml <<'CONFIG_EOF'
+        settings:
+          auth:
+            enabled: true
+            local:
+              enabled: true
+        service:
+          release-argus/Argus:
+            latest_version:
+              type: github
+              url: release-argus/Argus
+        CONFIG_EOF
+        fi
+        if [ ! -f /app/data/.argus-admin-password ]; then
+          if /usr/bin/argus -config.file /app/data/config.yml -data.database-file /app/data/argus.db -auth.create-admin admin > /app/data/.argus-admin.tmp 2> /app/data/.argus-admin-error; then
+            mv /app/data/.argus-admin.tmp /app/data/.argus-admin-password
+            chmod 600 /app/data/.argus-admin-password
+          else
+            echo "WARNING: first admin creation failed (see /app/data/.argus-admin-error); finish the first-run setup in the web UI"
+            rm -f /app/data/.argus-admin.tmp
+          fi
+        fi
+        exec /usr/bin/argus -config.file /app/data/config.yml -data.database-file /app/data/argus.db
+    healthcheck:
+      test: ["CMD", "/healthcheck", "http://localhost:8080/api/v1/healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+x-app-meta:
+  web:
+    port: 19475
+    protocol: http
